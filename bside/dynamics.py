@@ -162,9 +162,10 @@ class LinearModel(Model):
         self._mat_x = mat_x
         self._mat_u = mat_u
         if mat_u is not None and mat_u.indices.numel() > 0:
-            self.indices = torch.unique(torch.cat([mat_x.indices, mat_u.indices]))
+            indices = torch.unique(torch.cat([mat_x.indices, mat_u.indices]))
         else:
-            self.indices = torch.unique(mat_x.indices)
+            indices = torch.unique(mat_x.indices)
+        self.register_buffer('indices', indices)
 
     def update(
         self,

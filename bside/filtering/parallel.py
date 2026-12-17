@@ -58,7 +58,8 @@ def _scan_recursive(
 
     T = elems[0].shape[0]
     batch_elems = elems[0].shape[1:-2].numel() if elems[0].ndim > 3 else 1
-    if T <= 16 or T * batch_elems <= 1500:
+    threshold = 16384 if elems[0].is_cuda else 1500
+    if T <= 16 or T * batch_elems <= threshold:
         return _scan_hs(elems, op, reverse)
 
     even = tuple(e[0:T - (T % 2):2] for e in elems)

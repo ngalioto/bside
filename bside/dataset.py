@@ -165,6 +165,20 @@ class Data:
 
         return torch.Size() if self.y is None else self.y.shape[:-2]
 
+    def to(
+        self,
+        *args,
+        **kwargs,
+    ) -> "Data":
+        """Move / cast ``y`` and ``u`` (and move ``mask`` to the same device, keeping bool dtype)."""
+
+        if self.y is None:
+            return Data()
+        y = self.y.to(*args, **kwargs)
+        u = None if self.u is None else self.u.to(*args, **kwargs)
+        mask = None if self._mask is None else self._mask.to(device=y.device)
+        return Data(y=y, u=u, mask=mask)
+
     def __getitem__(
         self, 
         index: int | slice
@@ -299,6 +313,26 @@ class DataTrajectories:
         self.u_std = torch.tensor(1.)
 
         self.index = 0
+
+    def to(
+        self,
+        *args,
+        **kwargs,
+    ) -> "DataTrajectories":
+        """Return a shallow copy with trajectory tensors moved / cast to the target device/dtype."""
+
+        new = copy.copy(self)
+        new.y = self.y.to(*args, **kwargs)
+        new.u = None if self.u is None else self.u.to(*args, **kwargs)
+        new.y_mean = self.y_mean.to(*args, **kwargs)
+        new.y_std = self.y_std.to(*args, **kwargs)
+        new.u_mean = self.u_mean.to(*args, **kwargs)
+        new.u_std = self.u_std.to(*args, **kwargs)
+        dev = new.y.device
+        new.start_indices = self.start_indices.to(device=dev)
+        new.end_indices = self.end_indices.to(device=dev)
+        new._traj_lengths = self._traj_lengths.to(device=dev)
+        return new
 
 
     def _init_from_filename(

@@ -60,7 +60,7 @@ def _ensure_linear_gaussian(
     if isinstance(model, LinearModel):
         return LinearGaussianModel(
             model=model,
-            noise_cov=PSDMatrix(eps * torch.eye(dim))
+            noise_cov=PSDMatrix(eps * torch.eye(dim, dtype=model.mat_x.dtype, device=model.mat_x.device))
         )
     raise ValueError(
         f"Kalman filter requires a LinearModel (or subclass); got {type(model)}."
@@ -467,6 +467,10 @@ class _LinearGaussianObservations:
         if obs is not self._obs_source:
             self._obs_source = obs
             self._obs_wrapped = _ensure_linear_gaussian(obs, self.model.ydim)
+        elif self._obs_wrapped is not obs:
+            ref = obs.mat_x
+            if self._obs_wrapped.noise_cov.device != ref.device or self._obs_wrapped.noise_cov.dtype != ref.dtype:
+                self._obs_wrapped._noise_cov = self._obs_wrapped._noise_cov.to(dtype=ref.dtype, device=ref.device)
         return self._obs_wrapped
 
 

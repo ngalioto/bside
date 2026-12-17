@@ -43,8 +43,9 @@ def plot_filtering_distributions(
     # matplotlib is optional (``pip install bside[plot]``); import on use only.
     import matplotlib.pyplot as plt
 
-    std_devs = torch.sqrt(covs.diagonal(dim1=-2, dim2=-1).clamp(min=0.0))
-    t = torch.arange(means.shape[0]) if t is None else t
+    means = means.detach().cpu()
+    std_devs = torch.sqrt(covs.detach().cpu().diagonal(dim1=-2, dim2=-1).clamp(min=0.0))
+    t = torch.arange(means.shape[0]) if t is None else t.detach().cpu()
     
     fig, ax = plt.subplots()
     xdim = means.shape[1]

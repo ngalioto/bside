@@ -53,6 +53,18 @@ class Covariance:
     def update(self) -> None:
         """No learnable parameters; present for interface parity with `PSDMatrix`."""
 
+    def to(self, *args, **kwargs) -> "Covariance":
+        new = Covariance(
+            val=None if self._val is None else self._val.to(*args, **kwargs),
+            sqrt=None if self._sqrt_val is None else self._sqrt_val.to(*args, **kwargs),
+        )
+        new._up_to_date = self._up_to_date
+        new._sqrt_up_to_date = self._sqrt_up_to_date
+        if self._inv_val is not None:
+            new._inv_val = self._inv_val.to(*args, **kwargs)
+            new._inv_up_to_date = self._inv_up_to_date
+        return new
+
 
 class FilteringDistribution:
 
@@ -185,6 +197,22 @@ class FilteringDistribution:
         if self._cov is not None:
             new._cov = copy.copy(self._cov)
         new.hyper_params = dict(self.hyper_params)
+        return new
+
+    def to(
+        self,
+        *args,
+        **kwargs,
+    ) -> "FilteringDistribution":
+        """Return a copy with all stored tensors moved / cast to the target device/dtype."""
+
+        new = self.snapshot()
+        for attr in ('mean', '_particles', 'quad_points', 'mean_weights', 'cov_weights', 'log_weights'):
+            val = getattr(new, attr)
+            if val is not None:
+                setattr(new, attr, val.to(*args, **kwargs))
+        if new._cov is not None:
+            new._cov = new._cov.to(*args, **kwargs)
         return new
 
     @property

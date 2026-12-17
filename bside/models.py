@@ -36,13 +36,13 @@ class Matrix(torch.nn.Module):
         elif indices.numel() > 0:
             raise ValueError('Parameter indices were provided but the matrix does not contain learnable entries.')
             
-        self.default = default
+        self.register_buffer('default', default)
         self._val = self.default.clone()
         self._inv_val = None
         self._inv_up_to_date = False
         self._shape = default.shape
-        self.mask = mask
-        self.indices = indices
+        self.register_buffer('mask', mask)
+        self.register_buffer('indices', indices)
         self.pdim = torch.numel(torch.unique(indices))
 
         # initialize parameters
@@ -52,6 +52,14 @@ class Matrix(torch.nn.Module):
         self._initialized = False
         self.update()
         self._initialized = True
+
+    def _apply(self, fn):
+        super()._apply(fn)
+        if self._val is not None:
+            self._val = fn(self._val)
+        if self._inv_val is not None:
+            self._inv_val = fn(self._inv_val)
+        return self
 
     @property
     def shape(
@@ -192,6 +200,12 @@ class PSDMatrix(Matrix):
             self._sqrt_up_to_date = True
         self._inv_val = None
         self._inv_up_to_date = False
+
+    def _apply(self, fn):
+        super()._apply(fn)
+        if self._sqrt_val is not None:
+            self._sqrt_val = fn(self._sqrt_val)
+        return self
 
     def update(
         self,

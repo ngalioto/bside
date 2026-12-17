@@ -136,15 +136,15 @@ def test_parallel_hessian_and_single_step_smoother():
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
 def test_filters_and_inference_run_on_cuda():
     dev = torch.device("cuda")
-    A = bside.Matrix(0.9 * torch.eye(2, device=dev), mask=torch.eye(2, dtype=torch.bool, device=dev),
-                     indices=torch.arange(2, device=dev))
+    # Build on CPU and move via .to(cuda) to verify end-to-end device transfer.
+    A = bside.Matrix(0.9 * torch.eye(2), mask=torch.eye(2, dtype=torch.bool), indices=torch.arange(2))
+    Q = bside.CholeskyMatrix(0.1 * torch.eye(2), mask=torch.eye(2, dtype=torch.bool), indices=torch.tensor([2, 2]))
     ssm = bside.SSM(
         2, 2,
-        bside.LinearGaussianModel(model=bside.LinearModel(A), noise_cov=0.1 * torch.eye(2, device=dev)),
-        bside.LinearGaussianModel(model=bside.LinearModel(bside.Matrix(torch.eye(2, device=dev))),
-                                  noise_cov=0.1 * torch.eye(2, device=dev)),
-    )
-    init = bside.FilteringDistribution(mean=torch.zeros(2, device=dev), cov=torch.eye(2, device=dev))
+        bside.LinearGaussianModel(model=bside.LinearModel(A), noise_cov=Q),
+        bside.LinearGaussianModel(model=bside.IdentityModel(2), noise_cov=0.1 * torch.eye(2)),
+    ).to(dev)
+    init = bside.FilteringDistribution(mean=torch.zeros(2), cov=torch.eye(2)).to(dev)
     with torch.no_grad():
         data = bside.Data(y=ssm.measure(init.mean, T=30))
     assert data.y.device.type == "cuda"
@@ -155,6 +155,27 @@ def test_filters_and_inference_run_on_cuda():
         _, ll = flt.filter(data, init, compute_log_prob=True)
         assert ll.device.type == "cuda" and torch.isfinite(ll)
 
+    # IdentityModel (noiseless) observations also work after .to(cuda)
+    ssm_id = bside.SSM(2, 2, dynamics=bside.LinearGaussianModel(model=bside.LinearModel(bside.Matrix(0.9 * torch.eye(2))),
+                                                                noise_cov=0.1 * torch.eye(2)))
+    kf_id = bside.KalmanFilter(ssm_id)
+    ssm_id.to(dev)
+    _, ll_id = kf_id.filter(data, init, compute_log_prob=True)
+    assert ll_id.device.type == "cuda" and torch.isfinite(ll_id)
+
     post = bside.Posterior(bside.ParallelKalmanFilter(ssm), data, init)
-    theta_hat, _ = bside.map_estimate(post, torch.tensor([0.8, 0.8], device=dev), n_steps=5)
+    theta_hat, _ = bside.map_estimate(post, torch.tensor([0.8, 0.8, -1.0], device=dev), n_steps=5)
     assert theta_hat.device.type == "cuda" and torch.isfinite(theta_hat).all()
+
+
+def test_to_dtype_converts_ssm_data_and_init_dist():
+    A = bside.Matrix(0.9 * torch.eye(2), mask=torch.eye(2, dtype=torch.bool), indices=torch.arange(2))
+    Q = bside.CholeskyMatrix(0.1 * torch.eye(2))
+    ssm = bside.SSM(2, 2, bside.LinearGaussianModel(model=bside.LinearModel(A), noise_cov=Q)).to(torch.float64)
+    init = bside.FilteringDistribution(mean=torch.zeros(2), cov=torch.eye(2)).to(torch.float64)
+    mask = torch.ones(15, dtype=torch.bool)
+    mask[3] = False
+    data = bside.Data(y=torch.randn(15, 2), mask=mask).to(torch.float64)
+    assert data.y.dtype == torch.float64 and data.mask.dtype == torch.bool
+    _, ll = bside.ParallelKalmanFilter(ssm).filter(data, init, compute_log_prob=True)
+    assert ll.dtype == torch.float64 and torch.isfinite(ll)
