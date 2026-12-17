@@ -30,6 +30,7 @@ class DMD:
 
         self._A = None
         self._A_rom = None
+        self._basis = None
 
     @property
     def A(
@@ -100,6 +101,11 @@ class DMD:
         output : Tensor
     ) -> Tensor:
         
+        if self._A is not None:
+            return torch.mean((output - self.A @ input)**2)
+        if self._A_rom is not None and self._basis is not None:
+            pred = self._basis @ (self._A_rom @ (self._basis.T @ input))
+            return torch.mean((output - pred)**2)
         return torch.mean((output - self.A @ input)**2)
     
 
@@ -125,9 +131,9 @@ class DMD:
 
         if not isinstance(data, Data) and not isinstance(data, DataTrajectories):
             raise ValueError(f"The data must be an instance of the Data class or DataTrajectories class. Instead received {data.__class__.__name__}.")
-        rank = data.ydim if rank is None else rank
-        
+
         input, output = self.form_snapshot_matrices(data)
+        rank = input.shape[0] if rank is None else rank
 
         self.estimate_model(input, output, rank, rom)
         return self.loss(input, output)
@@ -150,9 +156,10 @@ class DMD:
         VTinvS = V.T / S
 
         if rom:
-            self.A_rom = U.T @ output @ VTinvS
+            self._basis = U
+            self.A_rom = (U.T @ output) @ VTinvS
         else:
-            self.A = output @ VTinvS @ U.T
+            self.A = (output @ VTinvS) @ U.T
 
     def test(
         self,
@@ -189,10 +196,13 @@ class TDMD(DMD):
             raise NotImplementedError('TDMD does not provide a reduced-order model.')
 
         m = input.shape[0]
-        _, _, Vh = torch.linalg.svd(torch.cat([input.T, output.T], dim=1), full_matrices=True)
+        Z = torch.cat([input.T, output.T], dim=1)
+        # Only need full_matrices when Z is wide (T < 2m); otherwise thin SVD gives full (2m, 2m) Vh.
+        _, _, Vh = torch.linalg.svd(Z, full_matrices=Z.shape[0] < Z.shape[1])
         V = Vh.mT
         V12, V22 = V[:m, m:], V[m:, m:]
-        self.A = (-V12 @ torch.linalg.inv(V22)).mT
+        # A^T = -V12 V22^{-1}  <=>  V22^T A = -V12^T
+        self.A = torch.linalg.solve(V22.mT, -V12.mT)
 
 
 class DMDc(DMD):
@@ -234,7 +244,7 @@ class DMDc(DMD):
     ) -> Tensor:
         
         if self._B is None:
-            raise RuntimeError("The A matrix has not been computed yet. " +
+            raise RuntimeError("The B matrix has not been computed yet. " +
                                "Please first call the method fit().")
         return self._B
     
@@ -302,6 +312,11 @@ class DMDc(DMD):
     ) -> Tensor:
         
         ydim = output.shape[0]
+        if self._A is not None and self._B is not None:
+            return torch.mean((output - self.A @ input[:ydim] - self.B @ input[ydim:])**2)
+        if self._A_rom is not None and self._B_rom is not None and self._basis is not None:
+            pred = self._basis @ (self._A_rom @ (self._basis.T @ input[:ydim]) + self._B_rom @ input[ydim:])
+            return torch.mean((output - pred)**2)
         return torch.mean((output - self.A @ input[:ydim] - self.B @ input[ydim:])**2)
 
     def estimate_model(
@@ -328,6 +343,7 @@ class DMDc(DMD):
         """
 
         ydim = output.shape[0]
+        rank = input.shape[0] if rank is None else rank
 
         # Compute the SVD of the input matrix
         U, S, V = torch.linalg.svd(input, full_matrices=False)
@@ -342,8 +358,11 @@ class DMDc(DMD):
         if rom:
             Uhat, _, _ = torch.linalg.svd(output, full_matrices=False)
             Uhat = Uhat[:, :rank]
-            self.A_rom = Uhat.T @ output @ VTinvS @ U1.T @ Uhat
-            self.B_rom = Uhat.T @ output @ VTinvS @ U2.T
+            self._basis = Uhat
+            M = (Uhat.T @ output) @ VTinvS
+            self.A_rom = M @ (U1.T @ Uhat)
+            self.B_rom = M @ U2.T
         else:
-            self.A = output @ VTinvS @ U1.T
-            self.B = output @ VTinvS @ U2.T
+            OV = output @ VTinvS
+            self.A = OV @ U1.T
+            self.B = OV @ U2.T

@@ -83,3 +83,39 @@ def test_tdmd_recovers_operator_and_is_less_damped_than_dmd_under_noise():
 def _fit_A(model, y):
     model.fit(bside.Data(y=y))
     return model.A
+
+
+def test_dmdc_fit_default_rank_recovers_A_and_B():
+    A_true = torch.tensor([[0.9, 0.05], [0.0, 0.85]])
+    B_true = torch.tensor([[0.1], [0.2]])
+    T = 200
+    x = torch.zeros(T, 2)
+    x[0] = torch.tensor([0.5, -0.5])
+    u = torch.randn(T, 1)
+    for t in range(T - 1):
+        x[t + 1] = A_true @ x[t] + B_true @ u[t]
+
+    dmdc = bside.DMDc()
+    loss = dmdc.fit(bside.Data(y=x, u=u))
+    assert torch.allclose(dmdc.A, A_true, atol=1e-4)
+    assert torch.allclose(dmdc.B, B_true, atol=1e-4)
+    assert loss < 1e-8
+
+
+def test_dmd_and_dmdc_fit_rom_succeeds():
+    A_true = torch.tensor([[0.95, 0.05], [-0.05, 0.9]])
+    B_true = torch.tensor([[0.1], [0.2]])
+    T = 100
+    x = torch.zeros(T, 2)
+    x[0] = torch.tensor([1.0, 0.5])
+    u = torch.randn(T, 1)
+    for t in range(T - 1):
+        x[t + 1] = A_true @ x[t] + B_true @ u[t]
+
+    dmd = bside.DMD()
+    loss_dmd = dmd.fit(bside.Data(y=x), rom=True)
+    assert torch.isfinite(loss_dmd) and dmd.A_rom.shape == (2, 2)
+
+    dmdc = bside.DMDc()
+    loss_dmdc = dmdc.fit(bside.Data(y=x, u=u), rom=True)
+    assert torch.isfinite(loss_dmdc) and dmdc.A_rom.shape == (2, 2) and dmdc.B_rom.shape == (2, 1)
