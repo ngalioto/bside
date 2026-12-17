@@ -15,7 +15,7 @@ filter (the particle filter's resampling is not differentiable).
 """
 
 from dataclasses import dataclass
-from math import log
+from math import exp, log
 from typing import Callable, Sequence
 
 import torch
@@ -66,18 +66,21 @@ def map_estimate(
     """
 
     theta = theta0.detach().clone().requires_grad_(True)
-    free = torch.ones(theta.shape[-1])
+    free = torch.ones(theta.shape[-1], dtype=theta.dtype, device=theta.device)
     if fixed is not None:
-        free[torch.as_tensor(fixed)] = 0.0
+        free[torch.as_tensor(fixed, dtype=torch.long, device=theta.device)] = 0.0
     opt = optimizer([theta], lr=lr)
 
     trace = []
     for _ in range(n_steps):
         opt.zero_grad()
         log_post = target(theta)
-        (-log_post.sum()).backward()
-        theta.grad.mul_(free).nan_to_num_(0.0)
-        opt.step()
+        finite = torch.isfinite(log_post)
+        if finite.any() and log_post.requires_grad:
+            (-log_post[finite].sum()).backward()
+            if theta.grad is not None:
+                theta.grad.mul_(free).nan_to_num_(0.0)
+                opt.step()
         trace.append(log_post.detach())
 
     return theta.detach(), torch.stack(trace)
@@ -135,8 +138,8 @@ def noise_continuation(
     parallel, and the best level is chosen per start.
     """
 
-    idx = torch.as_tensor(noise_indices)
-    levels = torch.as_tensor(levels, dtype=theta0.dtype)
+    idx = torch.as_tensor(noise_indices, dtype=torch.long, device=theta0.device)
+    levels = torch.as_tensor(levels, dtype=theta0.dtype, device=theta0.device)
     theta = theta0.detach().clone()
 
     thetas, log_posts = [], []
@@ -207,13 +210,13 @@ class HMC:
 
         theta = theta0.detach().clone()
         log_prob, grad = _log_prob_and_grad(self.target, theta)
-        self.inv_mass = torch.ones(theta.shape[-1])
+        self.inv_mass = torch.ones(theta.shape[-1], dtype=theta.dtype, device=theta.device)
         mass_window = (n_warmup // 4, 3 * n_warmup // 4)
         warm = []
 
         # Dual-averaging state
         eps = self.step_size
-        mu, h_bar, log_eps_bar = log(10 * eps), 0.0, 0.0
+        mu, h_bar, log_eps_bar = log(10 * eps), 0.0, log(eps)
         gamma, t0, kappa = 0.05, 10.0, 0.75
         n_adapt = 0
 
@@ -239,15 +242,17 @@ class HMC:
                 log_eps = mu - n_adapt**0.5 / gamma * h_bar
                 eta = n_adapt**-kappa
                 log_eps_bar = eta * log_eps + (1 - eta) * log_eps_bar
-                eps = float(torch.tensor(log_eps).exp())
+                eps = exp(log_eps)
                 if mass_window[0] <= it < mass_window[1]:
                     warm.append(theta.reshape(-1, theta.shape[-1]))
                 if it == mass_window[1] - 1 and warm:
-                    # Diagonal mass from the warm-up variance, then restart step-size adaptation.
-                    self.inv_mass = torch.cat(warm).var(0).clamp(min=1e-8)
-                    mu, h_bar, log_eps_bar, n_adapt = log(10 * eps), 0.0, 0.0, 0
+                    cat_warm = torch.cat(warm)
+                    if cat_warm.shape[0] > 1:
+                        # Diagonal mass from the warm-up variance, then restart step-size adaptation.
+                        self.inv_mass = cat_warm.var(0).clamp(min=1e-8)
+                        mu, h_bar, log_eps_bar, n_adapt = log(10 * eps), 0.0, log(eps), 0
                 if it == n_warmup - 1:
-                    eps = float(torch.tensor(log_eps_bar).exp())
+                    eps = exp(log_eps_bar)
             else:
                 samples.append(theta.clone())
                 log_probs.append(log_prob.clone())
@@ -286,6 +291,21 @@ def laplace_covariance(
     return (evecs / evals) @ evecs.mT
 
 
+def _autocorrelation_raw(
+    samples: Tensor,
+    max_lag: int | None = None,
+) -> Tensor:
+    """Per-chain autocorrelation (preserves the chain dimension for 3-D input)."""
+
+    x = samples - samples.mean(0, keepdim=True)
+    n = x.shape[0]
+    max_lag = n - 1 if max_lag is None else min(max_lag, n - 1)
+    n_fft = 1 << (2 * n - 1).bit_length()
+    f = torch.fft.rfft(x, n=n_fft, dim=0)
+    acov = torch.fft.irfft(f.abs().square(), n=n_fft, dim=0)[: max_lag + 1] / n
+    return acov / acov[:1]
+
+
 def autocorrelation(
     samples: Tensor,
     max_lag: int | None = None,
@@ -296,12 +316,7 @@ def autocorrelation(
     Returns ``(max_lag + 1, p)``.
     """
 
-    x = samples - samples.mean(0)
-    n = x.shape[0]
-    max_lag = n - 1 if max_lag is None else min(max_lag, n - 1)
-    f = torch.fft.rfft(x, n=2 * n, dim=0)
-    acov = torch.fft.irfft(f * f.conj(), n=2 * n, dim=0)[: max_lag + 1] / n
-    acf = acov / acov[:1]
+    acf = _autocorrelation_raw(samples, max_lag=max_lag)
     return acf.mean(1) if acf.ndim == 3 else acf
 
 
@@ -314,21 +329,17 @@ def effective_sample_size(
     several chains ``(n, C, p)`` the per-chain values are summed.
     """
 
-    if samples.ndim == 3:
-        return torch.stack([effective_sample_size(samples[:, c]) for c in range(samples.shape[1])]).sum(0)
-
     n = samples.shape[0]
-    acf = autocorrelation(samples)
-    ess = []
-    for rho in acf.T:
-        tau = -1.0
-        for m in range(0, n - 1, 2):
-            pair = rho[m] + rho[m + 1]
-            if pair <= 0:
-                break
-            tau += 2 * pair.item()
-        ess.append(n / max(tau, 1.0 / n))
-    return torch.tensor(ess)
+    acf = _autocorrelation_raw(samples)
+    m = n // 2
+    if m > 0:
+        pairs = acf[: 2 * m : 2] + acf[1 : 2 * m : 2]
+        keep = (pairs > 0).to(torch.int8).cumprod(dim=0).bool()
+        tau = -1.0 + 2.0 * torch.where(keep, pairs, 0.0).sum(dim=0)
+    else:
+        tau = torch.full(acf.shape[1:], -1.0, dtype=acf.dtype, device=acf.device)
+    ess = n / tau.clamp(min=1.0 / n)
+    return ess.sum(dim=0) if samples.ndim == 3 else ess
 
 
 def potential_scale_reduction(

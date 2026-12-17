@@ -96,11 +96,23 @@ class Posterior:
         # Give the prior the parameter batch dims too, so the first predict / update
         # (e.g. sigma points) already lines up with the batched model.
         ones = [1] * n_traj
-        m0, P0 = self.init_dist.mean, self.init_dist.cov
-        init_dist = FilteringDistribution(
-            mean=m0.expand(*lead, *ones, m0.shape[-1]),
-            cov=P0.expand(*lead, *ones, *P0.shape[-2:]),
-        )
+        m0 = self.init_dist.mean
+        if (
+            self.init_dist._cov is not None
+            and self.init_dist._cov._sqrt_up_to_date
+            and not self.init_dist._cov._up_to_date
+        ):
+            L0 = self.init_dist.sqrt_cov
+            init_dist = FilteringDistribution(
+                mean=m0.expand(*lead, *ones, m0.shape[-1]),
+                sqrt_cov=L0.expand(*lead, *ones, *L0.shape[-2:]),
+            )
+        else:
+            P0 = self.init_dist.cov
+            init_dist = FilteringDistribution(
+                mean=m0.expand(*lead, *ones, m0.shape[-1]),
+                cov=P0.expand(*lead, *ones, *P0.shape[-2:]),
+            )
         _, log_prob = self.filter.filter(
             data=self.data, init_dist=init_dist, y0=self.y0, compute_log_prob=True, params=theta,
         )
@@ -115,7 +127,7 @@ class Posterior:
 
         if self.prior is None:
             return torch.zeros(params.shape[:-1], dtype=params.dtype, device=params.device)
-        return torch.as_tensor(self.prior(params), dtype=params.dtype).expand(params.shape[:-1])
+        return torch.as_tensor(self.prior(params), dtype=params.dtype, device=params.device).expand(params.shape[:-1])
 
     def __call__(
         self,
@@ -154,7 +166,7 @@ class Posterior:
             return self.log_likelihood(params)
         except (torch.linalg.LinAlgError, ValueError, RuntimeError):
             if params.ndim == 1:
-                return torch.tensor(float('-inf'), dtype=params.dtype)
+                return torch.tensor(float('-inf'), dtype=params.dtype, device=params.device)
             flat = params.reshape(-1, params.shape[-1])
             return torch.stack([self._safe_log_likelihood(theta) for theta in flat]).reshape(params.shape[:-1])
 

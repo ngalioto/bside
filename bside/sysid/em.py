@@ -67,6 +67,8 @@ class EM:
         self.ssm = ssm
         self.init_dist = init_dist.snapshot()
         self.y0 = y0
+        self._kf = KalmanFilter(model=self.ssm)
+        self._rts = RTSSmoother(self.ssm)
 
     # ------------------------------------------------------------------
     # E-step
@@ -91,15 +93,14 @@ class EM:
             Marginal log-likelihood ``log p(y | theta)`` (summed over a batch).
         """
 
-        kf = KalmanFilter(model=self.ssm)
-        filtered, log_marg = kf.filter(
+        filtered, log_marg = self._kf.filter(
             data=data,
             init_dist=self.init_dist,
             y0=self.y0,
             return_history=True,
             compute_log_prob=True,
         )
-        smoothed, gains = RTSSmoother(self.ssm).smooth(filtered, u=data.u, return_gains=True)
+        smoothed, gains = self._rts.smooth(filtered, u=data.u, return_gains=True)
 
         # Entries may have different batch shapes (an unbatched prior followed by
         # batched posteriors), so broadcast before stacking.
@@ -107,8 +108,11 @@ class EM:
         d = self.ssm.xdim
         m_s = torch.stack([s.mean.expand(*batch, d) for s in smoothed], dim=-2)
         P_s = torch.stack([s.cov.expand(*batch, d, d) for s in smoothed], dim=-3)
-        G = torch.stack([g.expand(*batch, d, d) for g in gains], dim=-3)
-        P_lag = P_s[..., 1:, :, :] @ G.mT
+        if gains:
+            G = torch.stack([g.expand(*batch, d, d) for g in gains], dim=-3)
+            P_lag = P_s[..., 1:, :, :] @ G.mT
+        else:
+            P_lag = P_s.new_empty(*batch, 0, d, d)
 
         return m_s, P_s, P_lag, torch.as_tensor(log_marg).sum()
 

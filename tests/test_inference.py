@@ -93,3 +93,34 @@ def test_potential_scale_reduction_flags_disagreeing_chains():
 def test_laplace_covariance_of_gaussian_is_exact():
     target = lambda x: (-0.5 * (x / torch.tensor([1.0, 0.1])) ** 2).sum(-1)  # noqa: E731
     assert torch.allclose(bside.laplace_covariance(target, torch.zeros(2)), torch.diag(torch.tensor([1.0, 0.01])))
+
+
+def test_map_estimate_handles_all_invalid_and_hmc_small_warmup():
+    theta, trace = bside.map_estimate(
+        lambda x: torch.full(x.shape[:-1], float('-inf'), dtype=x.dtype, device=x.device),
+        torch.zeros(2),
+        n_steps=3,
+    )
+    assert torch.equal(theta, torch.zeros(2))
+    assert torch.isneginf(trace).all()
+
+    hmc = bside.HMC(lambda x: -0.5 * (x**2).sum(-1), n_leapfrog=3)
+    samples, _ = hmc(torch.zeros(2), n_samples=10, n_warmup=2)
+    assert torch.isfinite(hmc.inv_mass).all()
+    assert torch.isfinite(samples).all()
+
+
+def test_effective_sample_size_matches_geyer_reference():
+    torch.manual_seed(0)
+    # AR(1) chains with phi = 0.7: analytical tau = (1 + phi) / (1 - phi) ~ 5.67
+    n, C, p = 2000, 3, 2
+    x = torch.zeros(n, C, p, dtype=torch.float64)
+    eps = torch.randn(n, C, p, dtype=torch.float64)
+    for t in range(1, n):
+        x[t] = 0.7 * x[t - 1] + eps[t]
+
+    ess_3d = bside.effective_sample_size(x)
+    ess_sum = sum(bside.effective_sample_size(x[:, c]) for c in range(C))
+    assert ess_3d.dtype == torch.float64
+    assert torch.allclose(ess_3d, ess_sum, rtol=1e-10)
+    assert ((ess_3d > 500) & (ess_3d < 2000)).all()
