@@ -27,6 +27,12 @@ submodule registration works without surprises.
 """
 
 
+def _matvec(M: Tensor, v: Tensor) -> Tensor:
+    """Batched matrix-vector product ``M @ v`` (same semantics as ``einsum('...ij,...j->...i', M, v)``)."""
+
+    return v @ M.T if M.ndim == 2 else (M @ v.unsqueeze(-1)).squeeze(-1)
+
+
 class Model(torch.nn.Module, ABC):
 
     def __init__(
@@ -92,15 +98,15 @@ class Model(torch.nn.Module, ABC):
         if u is not None:
             if u.ndim == 1:
                 u = u.unsqueeze(0)
-            elif u.shape[0] < T:
-                raise ValueError(f'{T} timesteps specified, but only {u.shape[0]} inputs provided')
+            if u.shape[-2] < T:
+                raise ValueError(f'{T} timesteps specified, but only {u.shape[-2]} inputs provided')
 
         # Collect the steps and stack them (no in-place writes), so simulations are
         # differentiable with respect to the model's parameters.
         step = self.sample if stochastic else self
         states = [x if batch else x.unsqueeze(0)]
         for ii in range(T):
-            states.append(step(states[-1], u[ii] if u is not None else None))
+            states.append(step(states[-1], u[..., ii, :] if u is not None else None))
 
         x_out = torch.stack(states if keep_x0 else states[1:], dim=1)
         return x_out if batch else x_out.squeeze(0)
@@ -155,7 +161,10 @@ class LinearModel(Model):
 
         self._mat_x = mat_x
         self._mat_u = mat_u
-        self.indices = torch.unique(mat_x.indices)
+        if mat_u is not None and mat_u.indices.numel() > 0:
+            self.indices = torch.unique(torch.cat([mat_x.indices, mat_u.indices]))
+        else:
+            self.indices = torch.unique(mat_x.indices)
 
     def update(
         self,
@@ -206,10 +215,10 @@ class LinearModel(Model):
         batched, sigma-point, and ensemble inputs uniformly.
         """
 
-        x_next = torch.einsum('...ij,...j->...i', self.mat_x, x)
+        x_next = _matvec(self.mat_x, x)
 
         if self._mat_u is not None and u is not None:
-            x_next = x_next + torch.einsum('...ij,...j->...i', self.mat_u, u)
+            x_next = x_next + _matvec(self.mat_u, u)
 
         return x_next
 
@@ -368,7 +377,9 @@ class AdditiveModel(Model):
         """
         
         shape = x.shape[:-1] if N is None else (N,)
-        noise = torch.einsum('...ij,...j->...i', self.sqrt_noise_cov, torch.randn(*shape, self.out_dim))
+        L = self.sqrt_noise_cov
+        eps = torch.randn(*shape, self.out_dim, dtype=L.dtype, device=L.device)
+        noise = _matvec(L, eps)
         return noise + self.forward(x, u)
 
 

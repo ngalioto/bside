@@ -196,3 +196,71 @@ def test_process_noise_requires_a_noise_model():
     ssm = bside.SSM(xdim=2, ydim=2, dynamics=bside.LinearModel(bside.Matrix(torch.eye(2))))
     with pytest.raises(ValueError):
         ssm.measure(torch.zeros(2), T=3, process_noise=True)
+
+
+def test_fixed_psdmatrix_update_preserves_cholesky_cache():
+    Q = bside.PSDMatrix(torch.tensor([[2.0, 0.5], [0.5, 1.0]]))
+    L = Q.sqrt
+    inv = Q.inv
+    Q.update(torch.tensor([1.0, 2.0]))  # mask is None -> cache preserved
+    assert Q._sqrt_up_to_date and Q._sqrt_val is L
+    assert Q._inv_up_to_date and Q._inv_val is inv
+
+
+def test_psdmatrix_setters_update_shape_and_diagonal_rejects_non_diag_sqrt():
+    Sigma = bside.CholeskyMatrix(torch.eye(2), mask=torch.eye(2, dtype=torch.bool), indices=torch.arange(2))
+    Sigma.update(torch.zeros(4, 2))
+    assert Sigma.shape == (4, 2, 2)
+
+    with pytest.raises(ValueError):
+        bside.DiagonalMatrix(default_sqrt=torch.tensor([[1.0, 0.0], [0.5, 1.0]]))
+
+    D = bside.DiagonalMatrix(default_sqrt=torch.diag(torch.tensor([2.0, 3.0])))
+    assert torch.allclose(torch.diagonal(D.inv), torch.tensor([0.25, 1.0 / 9.0]))
+
+
+def test_linear_model_indices_and_predict_batched_inputs():
+    A = bside.Matrix(torch.eye(2), mask=torch.eye(2, dtype=torch.bool), indices=torch.tensor([0, 1]))
+    B = bside.Matrix(torch.ones(2, 1), mask=torch.ones(2, 1, dtype=torch.bool), indices=torch.tensor([2, 3]))
+    m = bside.LinearModel(A, B)
+    assert torch.equal(m.indices, torch.tensor([0, 1, 2, 3]))
+
+    with pytest.raises(ValueError):
+        m.predict(torch.zeros(2), u=torch.ones(1), T=3)
+
+    x0 = torch.randn(3, 2)
+    u = torch.randn(3, 5, 1)
+    batched = m.predict(x0, u=u, T=5)
+    for b in range(3):
+        assert torch.allclose(batched[b], m.predict(x0[b], u=u[b], T=5))
+
+
+def test_data_trajectories_without_inputs_and_reiterable():
+    d1 = bside.Data(y=torch.randn(8, 2))
+    d2 = bside.Data(y=torch.randn(10, 2))
+    dt = bside.DataTrajectories(batch=[d1, d2])
+    assert dt.udim == 0
+    assert isinstance(dt.max_length, int) and dt.max_length == 10
+    assert isinstance(dt.min_length, int) and dt.min_length == 8
+    assert dt[0].u is None and dt[0:1].u is None and dt[2:2].y is None
+    assert len(list(dt)) == 2
+    assert len(list(dt)) == 2  # re-iterable
+
+
+def test_subspace_encoder_backward_with_linear_submodels_and_no_inputs():
+    obs = bside.LinearModel(bside.Matrix(torch.eye(2), mask=torch.ones(2, 2, dtype=torch.bool), indices=torch.arange(4)))
+    dyn = bside.LinearModel(
+        bside.Matrix(0.9 * torch.eye(2), mask=torch.ones(2, 2, dtype=torch.bool), indices=torch.arange(4)),
+        bside.Matrix(torch.ones(2, 1)),
+    )
+    enc = bside.SubspaceEncoder(xdim=2, ydim=2, udim=1, num_y_hist=3, num_u_hist=3, dynamics=dyn, observations=obs)
+    d1 = bside.Data(y=torch.randn(10, 2), u=torch.randn(10, 1))
+    d2 = bside.Data(y=torch.randn(8, 2), u=torch.randn(8, 1))
+    loss = enc._loss(5, bside.DataTrajectories(batch=[d1, d2]), torch.nn.MSELoss())
+    loss.backward()
+    assert all(p.grad is not None for p in enc.encoder.parameters())
+
+    # Works without control inputs (u=None)
+    enc_nou = bside.SubspaceEncoder(xdim=2, ydim=2, udim=0, num_y_hist=3, num_u_hist=0)
+    out = enc_nou(bside.Data(y=torch.randn(9, 2)), T=4)
+    assert out.shape == (6, 2)

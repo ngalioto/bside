@@ -71,7 +71,7 @@ class Data:
         if y is not None:
             if not isinstance(y, torch.Tensor) and not isinstance(y, ndarray):
                 raise TypeError("y must be a PyTorch tensor or a numpy array.")
-            self.y = torch.tensor(y, dtype=torch.float32) if isinstance(y, ndarray) else y
+            self.y = torch.tensor(y, dtype=torch.get_default_dtype()) if isinstance(y, ndarray) else y
 
             if self.y.ndim == 1:
                 self.y = self.y[...,None]
@@ -85,7 +85,7 @@ class Data:
                 if not isinstance(u, torch.Tensor) and not isinstance(u, ndarray):
                     raise TypeError("u must be a PyTorch tensor or a numpy array.")
                 
-                self.u = torch.tensor(u, dtype=torch.float32) if isinstance(u, ndarray) else u
+                self.u = torch.tensor(u, dtype=torch.get_default_dtype()) if isinstance(u, ndarray) else u
 
                 if self.u.ndim == 1:
                     self.u = self.u.unsqueeze(1)
@@ -96,7 +96,7 @@ class Data:
                 self.u = None
                 self.udim = 0
             if mask is not None:
-                mask = torch.as_tensor(mask).to(torch.bool)
+                mask = torch.as_tensor(mask, dtype=torch.bool, device=self.y.device)
                 if mask.shape != self.y.shape[:-1]:
                     raise ValueError(f"`mask` must have shape {tuple(self.y.shape[:-1])}, got {tuple(mask.shape)}.")
             self._mask = mask
@@ -148,11 +148,13 @@ class Data:
     @property
     def mask(
         self
-    ) -> Tensor:
+    ) -> Tensor | None:
         """Boolean ``(..., T)``: True where a measurement is available."""
 
         if self._mask is not None:
             return self._mask
+        if self.y is None:
+            return None
         return ~torch.isnan(self.y).any(-1)
 
     @property
@@ -349,7 +351,7 @@ class DataTrajectories:
         self.u = torch.cat([data.u for data in batch], dim=0) if batch[0].u is not None else None
 
         self.ydim = self.y.shape[1]
-        self.udim = self.u.shape[1]
+        self.udim = self.u.shape[1] if self.u is not None else 0
 
         self.num_traj = len(batch)
         self.traj_lengths = torch.tensor([data.size for data in batch])
@@ -502,6 +504,7 @@ class DataTrajectories:
             An iterator over the dataset.
         """
                 
+        self.index = 0
         return self
     
     def __next__(
@@ -555,18 +558,20 @@ class DataTrajectories:
         
         if isinstance(index, int):
             y = self.y[self.start_indices[index]:self.end_indices[index]]
-            u = self.u[self.start_indices[index]:self.end_indices[index]]
+            u = self.u[self.start_indices[index]:self.end_indices[index]] if self.u is not None else None
             return Data(y, u)
         elif isinstance(index, slice):
             # convert the trajectory slice into a range of trajectory indices
             traj_indices = range(*index.indices(self.num_traj))
+            if not traj_indices:
+                return Data()
             # convert trajectory indices into data indices
             data_indices = torch.cat([torch.arange(
                 self.start_indices[idx], 
                 self.end_indices[idx]
                 ) for idx in traj_indices])
             y = self.y[data_indices]
-            u = self.u[data_indices]
+            u = self.u[data_indices] if self.u is not None else None
             return Data(y, u)
         else:
             raise TypeError("Invalid argument type.")        
@@ -618,8 +623,8 @@ class DataTrajectories:
         """
         
         self._traj_lengths = value
-        self._max_length = max(value)
-        self._min_length = min(value)
+        self._max_length = int(value.max().item())
+        self._min_length = int(value.min().item())
     
     @property
     def max_length(

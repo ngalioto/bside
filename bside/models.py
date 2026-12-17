@@ -7,7 +7,7 @@ class Matrix(torch.nn.Module):
         self,
         default: Tensor,
         mask: Tensor | None = None,
-        indices: Tensor = torch.empty(0)
+        indices: Tensor | None = None
     ):
         
         """
@@ -20,10 +20,13 @@ class Matrix(torch.nn.Module):
         mask : Tensor, optional
             Mask for the matrix, by default None. If mask value is True, the matrix entry is a learnable parameter.
         indices : Tensor, optional
-            Indices of the learnable parameters, by default torch.empty(0).
+            Indices of the learnable parameters, by default empty.
         """
         
         super().__init__()
+
+        if indices is None:
+            indices = torch.empty(0, dtype=torch.long)
 
         if mask is not None:
             if default.shape != mask.shape:
@@ -46,7 +49,9 @@ class Matrix(torch.nn.Module):
         # Own (fallback) parameters: one per learnable entry, in mask order.  A global
         # parameter vector passed to `forward` / `update` is read through `indices`.
         self.params = torch.nn.Parameter(self.default[self.mask].clone()) if self.pdim > 0 else None
+        self._initialized = False
         self.update()
+        self._initialized = True
 
     @property
     def shape(
@@ -122,7 +127,10 @@ class Matrix(torch.nn.Module):
         values = self.params if params is None else params[..., self.indices]
 
         # A batch of parameter vectors (..., p) gives a batch of matrices (..., n, m).
-        matrix = self.default.expand(*values.shape[:-1], *self.default.shape).clone()
+        base = self.default
+        if base.dtype != values.dtype or base.device != values.device:
+            base = base.to(dtype=values.dtype, device=values.device)
+        matrix = base.expand(*values.shape[:-1], *base.shape).clone()
         matrix[..., self.mask] = values
         return matrix
     
@@ -131,6 +139,8 @@ class Matrix(torch.nn.Module):
         params: Tensor | None = None
     ) -> None:
         
+        if self.mask is None and self._initialized:
+            return
         self.val = self(params)
     
     def __repr__(
@@ -155,7 +165,7 @@ class PSDMatrix(Matrix):
         default: Tensor | None = None,
         default_sqrt: Tensor | None = None,
         mask: Tensor | None = None,
-        indices: Tensor = torch.empty(0),
+        indices: Tensor | None = None,
         sqrt_only: bool = False
     ) -> None:
 
@@ -177,9 +187,9 @@ class PSDMatrix(Matrix):
         super().__init__(default, mask, indices)
 
         self.sqrt_only = sqrt_only
-        self._up_to_date = True
-        self._sqrt_up_to_date = default_sqrt is not None
-
+        if default_sqrt is not None:
+            self._sqrt_val = default_sqrt
+            self._sqrt_up_to_date = True
         self._inv_val = None
         self._inv_up_to_date = False
 
@@ -188,10 +198,9 @@ class PSDMatrix(Matrix):
         params: Tensor | None = None
     ) -> None:
         
+        if self.mask is None and self._initialized:
+            return
         self.val = self(params)
-        self._up_to_date = True
-        self._sqrt_up_to_date = False
-        self._inv_up_to_date = False
 
     @property
     def val(
@@ -210,6 +219,7 @@ class PSDMatrix(Matrix):
     ) -> None:
 
         self._val = value
+        self._shape = value.shape
         self._up_to_date = True
         self._sqrt_up_to_date = False
         self._inv_up_to_date = False
@@ -232,6 +242,7 @@ class PSDMatrix(Matrix):
     ) -> None:
 
         self._sqrt_val = value
+        self._shape = value.shape
         self._sqrt_up_to_date = True
         self._up_to_date = False
         self._inv_up_to_date = False
@@ -284,9 +295,14 @@ class SquaredMatrix(Matrix):
         params: Tensor | None = None
     ) -> Tensor:
 
-        matrix = super().forward(params)
-        if self.mask is not None:
-            matrix[..., self.mask] = matrix[..., self.mask] ** 2
+        if self.mask is None:
+            return self.default.clone()
+        values = self.params if params is None else params[..., self.indices]
+        base = self.default
+        if base.dtype != values.dtype or base.device != values.device:
+            base = base.to(dtype=values.dtype, device=values.device)
+        matrix = base.expand(*values.shape[:-1], *base.shape).clone()
+        matrix[..., self.mask] = values ** 2
         return matrix
     
 class DiagonalMatrix(PSDMatrix):
@@ -300,18 +316,31 @@ class DiagonalMatrix(PSDMatrix):
         default: Tensor | None = None,
         default_sqrt: Tensor | None = None,
         mask: Tensor | None = None,
-        indices: Tensor = torch.empty(0),
+        indices: Tensor | None = None,
         sqrt_only: bool = False
     ) -> None:
 
         if default is not None and default.ndim == 2:
             if not torch.allclose(default, torch.diag(torch.diagonal(default))):
                 raise ValueError('`default` must be a diagonal matrix for DiagonalMatrix.')
+        if default_sqrt is not None and default_sqrt.ndim == 2:
+            if not torch.allclose(default_sqrt, torch.diag(torch.diagonal(default_sqrt))):
+                raise ValueError('`default_sqrt` must be a diagonal matrix for DiagonalMatrix.')
         if mask is not None and mask.ndim == 2:
             if not torch.equal(mask, torch.diag(torch.diagonal(mask))):
                 raise ValueError('`mask` must be diagonal for DiagonalMatrix.')
 
         super().__init__(default, default_sqrt, mask, indices, sqrt_only)
+
+    @property
+    def inv(
+        self
+    ) -> Tensor:
+
+        if not self._inv_up_to_date:
+            self._inv_val = self.compute_inv()
+            self._inv_up_to_date = True
+        return self._inv_val
 
     def compute_sqrt(
         self
@@ -334,7 +363,10 @@ class DiagonalMatrix(PSDMatrix):
         Diagonal inverse: reciprocal of the diagonal entries placed back on the diagonal.
         """
         
-        diag = torch.diagonal(self.val, dim1=-2, dim2=-1)
+        if not self._up_to_date and self._sqrt_up_to_date:
+            diag = torch.diagonal(self._sqrt_val, dim1=-2, dim2=-1) ** 2
+        else:
+            diag = torch.diagonal(self.val, dim1=-2, dim2=-1)
         if torch.any(diag == 0):
             raise ValueError('Matrix is not invertible')
         return torch.diag_embed(1.0 / diag)
@@ -356,7 +388,7 @@ class CholeskyMatrix(PSDMatrix):
         self,
         default: Tensor,
         mask: Tensor | None = None,
-        indices: Tensor = torch.empty(0),
+        indices: Tensor | None = None,
     ) -> None:
 
         if mask is not None and torch.triu(mask, 1).any():
@@ -364,7 +396,6 @@ class CholeskyMatrix(PSDMatrix):
         L = torch.linalg.cholesky(default)
         log_chol = torch.tril(L, -1) + torch.diag_embed(torch.log(torch.diagonal(L, dim1=-2, dim2=-1)))
         super().__init__(default=log_chol, mask=mask, indices=indices)
-        self.update()  # PSDMatrix.__init__ resets the caches after the first update
 
     def cholesky(
         self,
@@ -388,6 +419,8 @@ class CholeskyMatrix(PSDMatrix):
         params: Tensor | None = None
     ) -> None:
 
+        if self.mask is None and self._initialized:
+            return
         # The factor is known exactly; the dense matrix is formed only on demand.
         self.sqrt = self.cholesky(params)
 
@@ -427,7 +460,8 @@ class FeedforwardNetwork(torch.nn.Module):
         u: Tensor | None = None
     ) -> Tensor:
 
-        x = torch.cat((x, u), dim=-1) if u is not None else x.clone()
+        if u is not None:
+            x = torch.cat((x, u), dim=-1)
         for layer in self.layers:
             x = layer(x)
         return x
@@ -468,6 +502,7 @@ class ResidualNetwork(torch.nn.Module):
         u: Tensor | None = None
     ) -> Tensor:
 
-        x = torch.cat((x, u), dim=-1) if u is not None else x.clone()
+        if u is not None:
+            x = torch.cat((x, u), dim=-1)
 
         return self.residual(x) + self.feedforward(x)

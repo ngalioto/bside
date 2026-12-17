@@ -125,36 +125,48 @@ class SubspaceEncoder(SSM):
         else:
             data = data.partition_trajectories(T, self.history_length)
 
-        y = torch.zeros(data.num_traj, T, self.ydim)
+        device = data.y.device
+        start_indices = data.start_indices.to(device)
+        traj_lengths = data.traj_lengths.to(device)
+        effective_lengths = traj_lengths - self.history_length
 
         # Indices for the time histories fed to the encoder
-        range_y = torch.arange(0, self.num_y_hist).expand(data.num_traj, self.num_y_hist)
-        y_idx = (range_y + data.start_indices.unsqueeze(1)).flatten()
-        range_u = torch.arange(0, self.num_u_hist).expand(data.num_traj, self.num_u_hist)
-        u_idx = (range_u + data.start_indices.unsqueeze(1)).flatten()
+        range_y = torch.arange(0, self.num_y_hist, device=device).expand(data.num_traj, self.num_y_hist)
+        y_idx = (range_y + start_indices.unsqueeze(1)).flatten()
+        if data.u is not None:
+            range_u = torch.arange(0, self.num_u_hist, device=device).expand(data.num_traj, self.num_u_hist)
+            u_idx = (range_u + start_indices.unsqueeze(1)).flatten()
+            u_hist = data.u[u_idx].reshape(data.num_traj, -1)
+        else:
+            u_hist = None
 
         # Initial latent state from the encoder
-        x = self.encoder(
-            data.y[y_idx].reshape(data.num_traj, -1),
-            data.u[u_idx].reshape(data.num_traj, -1) if data.u is not None else None,
-        )
-        y[:, 0] = self.observations(x)
+        x = self.encoder(data.y[y_idx].reshape(data.num_traj, -1), u_hist)
+        ys = [self.observations(x)]
 
         # Mask-based progressive update: only propagate trajectories that have not
-        # yet reached their end.  Preserves the existing `remaining_traj` trick
-        # so we don't waste compute on trajectories that finished early.
+        # yet reached their end.  Avoids in-place writes on `x` so autograd works
+        # with arbitrary dynamics / observation modules.
         for ii in range(1, T):
-            remaining_traj = ii < (data.traj_lengths - self.history_length)
-            x[remaining_traj] = self.dynamics(
-                x[remaining_traj],
-                data.u[data.start_indices[remaining_traj] + self.history_length + ii]
-                if data.u is not None else None,
-            )
-            y[remaining_traj, ii] = self.observations(x[remaining_traj])
+            remaining_traj = ii < effective_lengths
+            if remaining_traj.all():
+                u_t = data.u[start_indices + self.history_length + ii] if data.u is not None else None
+                x = self.dynamics(x, u_t)
+                ys.append(self.observations(x))
+            else:
+                u_t = data.u[start_indices[remaining_traj] + self.history_length + ii] if data.u is not None else None
+                x_active = self.dynamics(x[remaining_traj], u_t)
+                x = x.clone()
+                x[remaining_traj] = x_active
+                y_step = torch.zeros(data.num_traj, self.ydim, dtype=data.y.dtype, device=device)
+                y_step[remaining_traj] = self.observations(x_active)
+                ys.append(y_step)
+
+        y = torch.stack(ys, dim=1)
 
         # Trim trajectories that ended before T steps
-        range_tensor = torch.arange(0, T).expand(data.num_traj, T)
-        mask = (range_tensor < (data.traj_lengths - self.history_length).unsqueeze(1)).reshape(-1)
+        range_tensor = torch.arange(0, T, device=device).expand(data.num_traj, T)
+        mask = (range_tensor < effective_lengths.unsqueeze(1)).reshape(-1)
 
         return y.reshape(-1, self.ydim)[mask]
 
@@ -167,12 +179,13 @@ class SubspaceEncoder(SSM):
         
         outputs = self(data, T)
 
-        range_tensor = torch.arange(0, data.max_length).expand(data.num_traj, data.max_length)
+        device = data.y.device
+        range_tensor = torch.arange(0, data.max_length, device=device).expand(data.num_traj, data.max_length)
         mask = torch.logical_and(
             range_tensor >= self.history_length,
-            range_tensor < data.traj_lengths.unsqueeze(1),
+            range_tensor < data.traj_lengths.to(device).unsqueeze(1),
         )
-        target_idx = (range_tensor + data.start_indices.unsqueeze(1))[mask]
+        target_idx = (range_tensor + data.start_indices.to(device).unsqueeze(1))[mask]
 
         return loss_fctn(outputs, data.y[target_idx])
 
