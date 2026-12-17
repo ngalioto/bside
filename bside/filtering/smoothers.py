@@ -23,7 +23,7 @@ import torch
 from torch import Tensor
 from torch.linalg import solve_triangular
 
-from bside.dynamics import AdditiveModel, LinearGaussianModel
+from bside.dynamics import AdditiveModel, LinearGaussianModel, _matvec
 from bside.ssm import SSM
 from bside.filtering import functional as F
 from bside.filtering.distributions import FilteringDistribution
@@ -68,8 +68,9 @@ def _rts_backward_step(
     that predict unit differs between RTS and its sigma-point variants.
     """
 
-    G = _smoothing_gain(U, dist_p.cov)
-    mean = dist_f.mean + torch.einsum('...ij,...j->...i', G, dist_s_next.mean - dist_p.mean)
+    sqrt_P = dist_p.sqrt_cov if (dist_p._cov is not None and dist_p._cov._sqrt_up_to_date) else None
+    G = _smoothing_gain(U, dist_p.cov, sqrt_P_pred=sqrt_P)
+    mean = dist_f.mean + _matvec(G, dist_s_next.mean - dist_p.mean)
     cov = dist_f.cov + G @ (dist_s_next.cov - dist_p.cov) @ G.mT
     return FilteringDistribution(mean=mean, cov=cov), G
 
@@ -180,10 +181,30 @@ class UnscentedRTSSmoother(_GaussianSmoother):
         self.beta = beta
         self.kappa = kappa
         self.lmbda = alpha**2 * (model.xdim + kappa) - model.xdim
+        self._ut_weights: Tuple[Tensor, Tensor] | None = None
+
+    def smooth(
+        self,
+        filtered_history: List[FilteringDistribution],
+        u: Tensor | None = None,
+        return_gains: bool = False,
+    ) -> List[FilteringDistribution] | Tuple[List[FilteringDistribution], List[Tensor]]:
+
+        if filtered_history:
+            tmp = filtered_history[0].snapshot()
+            tmp.form_ut_weights(self.alpha, self.beta, self.kappa, self.lmbda)
+            self._ut_weights = (tmp.mean_weights, tmp.cov_weights)
+        try:
+            return super().smooth(filtered_history, u=u, return_gains=return_gains)
+        finally:
+            self._ut_weights = None
 
     def _predict(self, dist_f, u):
         dist = dist_f.snapshot()
-        dist.form_ut_weights(self.alpha, self.beta, self.kappa, self.lmbda)
+        if self._ut_weights is not None:
+            dist.mean_weights, dist.cov_weights = self._ut_weights
+        else:
+            dist.form_ut_weights(self.alpha, self.beta, self.kappa, self.lmbda)
         dist.form_ut_points(self.lmbda)
         return F.gaussian_quadrature(self.model.dynamics, dist, u=u, crossCov=True)
 
@@ -204,15 +225,14 @@ def _additive_gauss_log_transition(
     Returns a (J, I) tensor of log-probabilities.
     """
 
-    f_curr = dynamics(x_curr, u)  # (I, d)
-    # residuals[j, i] = x_next[j] - f_curr[i]; shape (J, I, d)
-    residuals = x_next.unsqueeze(1) - f_curr.unsqueeze(0)
+    f_curr = F._evaluate(dynamics, x_curr, u)  # (I, d)
     L_Q = dynamics.sqrt_noise_cov
-    d = residuals.shape[-1]
-    # solve_triangular over the last axis: treat residuals as ((J*I), d) batch
-    flat = residuals.reshape(-1, d).T  # (d, J*I)
-    sol = solve_triangular(L_Q, flat, upper=False)  # (d, J*I)
-    mahal = torch.sum(sol * sol, dim=0).reshape(residuals.shape[:-1])  # (J, I)
+    d = x_next.shape[-1]
+    # L_Q^{-1} (x_next[j] - f_curr[i]) = L_Q^{-1} x_next[j] - L_Q^{-1} f_curr[i]:
+    # O(J + I) triangular solves instead of O(J * I).
+    z_next = solve_triangular(L_Q, x_next.T, upper=False).T  # (J, d)
+    z_curr = solve_triangular(L_Q, f_curr.T, upper=False).T  # (I, d)
+    mahal = torch.cdist(z_next, z_curr, p=2.0).square()      # (J, I)
     log_det = 2 * torch.sum(torch.log(torch.diagonal(L_Q)))
     return -0.5 * (mahal + log_det + d * log(2 * pi))
 
@@ -243,41 +263,49 @@ class ParticleSmoother:
     def smooth(
         self,
         filtered_history: List[FilteringDistribution],
+        u: Tensor | None = None,
     ) -> List[FilteringDistribution]:
 
         T = len(filtered_history)
-        N = filtered_history[-1].size
+        final = filtered_history[-1]
+        N = final.size
         J = self.n_samples or N
 
-        d = filtered_history[-1].particles.shape[-1]
-        smoothed_particles = torch.zeros(T, J, d)
+        d = final.particles.shape[-1]
+        dtype, device = final.particles.dtype, final.particles.device
+        smoothed_particles = torch.zeros(T, J, d, dtype=dtype, device=device)
 
         # Step T-1: sample J indices from the final filtered weights.
-        final = filtered_history[-1]
         idx = torch.multinomial(final.normalized_weights(), J, replacement=True)
         smoothed_particles[-1] = final.particles[idx]
+
+        L_Q = self.model.dynamics.sqrt_noise_cov
+        exp_floor = -80.0 if dtype == torch.float32 else -500.0
 
         for t in range(T - 2, -1, -1):
             dist_t = filtered_history[t]
             log_w_t = dist_t.log_weights  # already normalized
             x_next = smoothed_particles[t + 1]  # (J, d)
 
-            log_trans = _additive_gauss_log_transition(
-                x_next, dist_t.particles, self.model.dynamics, u=None,
-            )  # (J, N)
+            # Unnormalized log transition up to the constant -0.5*(log_det + d*log(2*pi)),
+            # which cancels when normalizing each row below.
+            f_curr = F._evaluate(self.model.dynamics, dist_t.particles, _input_at(u, t))
+            z_next = solve_triangular(L_Q, x_next.T, upper=False).T
+            z_curr = solve_triangular(L_Q, f_curr.T, upper=False).T
+            log_back = -0.5 * torch.cdist(z_next, z_curr, p=2.0).square() + log_w_t.unsqueeze(0)
 
-            # Per-trajectory backward weights: log_w_{i|j} = log_w_t[i] + log p(x_next^j | x_curr^i)
-            log_back = log_trans + log_w_t.unsqueeze(0)  # (J, N)
-            # Normalize across i for each j
-            log_back = log_back - torch.logsumexp(log_back, dim=1, keepdim=True)
-            back_w = torch.exp(log_back)  # (J, N)
-            # Sample one ancestor per trajectory
-            ancestors = torch.multinomial(back_w, 1, replacement=True).squeeze(-1)  # (J,)
+            # Shift by row max and clamp above the subnormal range (exp(-80) ~ 1.8e-35 << eps)
+            # to avoid x86 denormal slowdowns, then sample via vectorized inverse-CDF.
+            log_back -= log_back.amax(dim=1, keepdim=True)
+            back_w = log_back.clamp_min_(exp_floor).exp_()
+            cumw = torch.cumsum(back_w, dim=1)
+            u_draw = torch.rand(J, 1, dtype=dtype, device=device) * cumw[:, -1:]
+            ancestors = torch.searchsorted(cumw, u_draw, right=True).squeeze(-1).clamp(max=N - 1)
             smoothed_particles[t] = dist_t.particles[ancestors]
 
         # Wrap into FilteringDistributions with equal smoothed weights
         smoothed: List[FilteringDistribution] = []
-        log_w = -log(J) * torch.ones(J)
+        log_w = torch.full((J,), -log(J), dtype=dtype, device=device)
         for t in range(T):
             dist = FilteringDistribution(
                 particles=smoothed_particles[t],

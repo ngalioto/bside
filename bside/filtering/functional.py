@@ -25,12 +25,23 @@ from torch import Tensor
 from torch.linalg import solve_triangular
 
 from bside.filtering.distributions import FilteringDistribution
-from bside.dynamics import Model, AdditiveModel, LinearGaussianModel
+from bside.dynamics import Model, AdditiveModel, LinearGaussianModel, _matvec
 
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+def _solve_lower_vec(L: Tensor, v: Tensor) -> Tensor:
+    """Solve ``L z = v`` for lower-triangular ``L`` ``(..., d, d)`` and ``v`` ``(..., d)``."""
+
+    d = L.shape[-1]
+    if d == 1:
+        return v / L[..., 0]
+    if L.ndim == 2 and v.ndim >= 2:
+        return solve_triangular(L, v.reshape(-1, d).T, upper=False).T.reshape(v.shape)
+    return solve_triangular(L, v.unsqueeze(-1), upper=False).squeeze(-1)
+
 
 def _gaussian_log_prob_from_sqrt(
     v: Tensor,
@@ -38,9 +49,15 @@ def _gaussian_log_prob_from_sqrt(
 ) -> Tensor:
     """``log N(v; 0, L L^T)`` via a triangular solve (no explicit inverse)."""
 
-    z = solve_triangular(L, v.unsqueeze(-1), upper=False).squeeze(-1)
+    d = v.shape[-1]
+    if d == 1:
+        s = L[..., 0, 0]
+        z = v[..., 0] / s
+        return -0.5 * (z * z + 2 * torch.log(s) + log(2 * pi))
+
+    z = _solve_lower_vec(L, v)
     log_det = 2 * torch.sum(torch.log(torch.diagonal(L, dim1=-2, dim2=-1)), dim=-1)
-    return -0.5 * (torch.sum(z * z, dim=-1) + log_det + v.shape[-1] * log(2 * pi))
+    return -0.5 * (torch.sum(z * z, dim=-1) + log_det + d * log(2 * pi))
 
 
 def _evaluate(
@@ -61,6 +78,10 @@ def _evaluate(
     noise) instead of evaluating the deterministic part.
     """
 
+    if X.ndim == 2:
+        um = None if u is None else u.unsqueeze(0).expand(X.shape[0], u.shape[-1])
+        return model.sample(X, um) if stochastic else model(X, um)
+
     Xm = X.movedim(-2, 0)
     um = None if u is None else u.unsqueeze(0).expand(*Xm.shape[:-1], u.shape[-1])
     out = model.sample(Xm, um) if stochastic else model(Xm, um)
@@ -70,6 +91,8 @@ def _evaluate(
 def _broadcast_batch(*mats: Tensor) -> list[Tensor]:
     """Expand matrices ``(..., n, m)`` to a common batch shape."""
 
+    if all(M.ndim == 2 for M in mats):
+        return list(mats)
     batch = torch.broadcast_shapes(*(M.shape[:-2] for M in mats))
     return [M.expand(*batch, *M.shape[-2:]) for M in mats]
 
@@ -79,7 +102,8 @@ def _positive_diagonal(
 ) -> Tensor:
     """Row signs that make the diagonal of an upper-triangular ``R`` positive."""
 
-    return torch.where(torch.diagonal(R, dim1=-2, dim2=-1) < 0, -1.0, 1.0).to(R.dtype)
+    signs = torch.where(torch.diagonal(R, dim1=-2, dim2=-1) < 0, -1.0, 1.0)
+    return signs if signs.dtype == R.dtype else signs.to(R.dtype)
 
 
 # ---------------------------------------------------------------------------
@@ -104,10 +128,73 @@ def kalman_gain(
 
     if Sinv is not None:
         return U @ Sinv
+    if dist.dim == 1:
+        var = dist._cov._sqrt_val ** 2 if (dist._cov._sqrt_up_to_date and not dist._cov._up_to_date) else dist.cov
+        return U / var
     if dist._cov._sqrt_up_to_date:
         # K^T = S^{-1} U^T with S = L L^T
         return torch.cholesky_solve(U.mT, dist.sqrt_cov, upper=False).mT
     return torch.linalg.solve(dist.cov, U, left=False)
+
+
+def _kalman_update_step(
+    y: Tensor,
+    dist_x: FilteringDistribution,
+    dist_y: FilteringDistribution,
+    U: Tensor,
+    compute_log_prob: bool = False,
+    Sinv: Tensor | None = None,
+) -> Tuple[FilteringDistribution, Tensor | None]:
+    """
+    Fused Gaussian conditioning and (optional) marginal log-likelihood.
+
+    Shares the innovation residual ``v = y - mu_y`` and Cholesky factor ``L``
+    of ``S = L L^T`` between the likelihood and the update, using a single
+    triangular solve ``W = L^{-1} U^T`` so ``K v = W^T (L^{-1} v)`` and
+    ``P - K U^T = P - W^T W`` (preserving symmetry).
+    """
+
+    v = y - dist_y.mean
+    if Sinv is not None:
+        K = U @ Sinv
+        log_lik = dist_y.log_prob(y) if compute_log_prob else None
+        mean = dist_x.mean + _matvec(K, v)
+        cov = dist_x.cov - K @ U.mT
+    elif dist_y.dim == 1:
+        if dist_y._cov._sqrt_up_to_date and not dist_y._cov._up_to_date:
+            s = dist_y._cov._sqrt_val
+            var = s * s
+            log_lik = -0.5 * ((v[..., 0] / s[..., 0, 0]) ** 2 + 2 * torch.log(s[..., 0, 0]) + log(2 * pi)) if compute_log_prob else None
+        else:
+            var = dist_y.cov
+            log_lik = -0.5 * ((v[..., 0] ** 2) / var[..., 0, 0] + torch.log(var[..., 0, 0]) + log(2 * pi)) if compute_log_prob else None
+        K = U / var
+        mean = dist_x.mean + _matvec(K, v)
+        cov = dist_x.cov - K @ U.mT
+    elif compute_log_prob or dist_y._cov._sqrt_up_to_date:
+        L = dist_y.sqrt_cov
+        z = _solve_lower_vec(L, v)
+        if compute_log_prob:
+            log_det = 2 * torch.sum(torch.log(torch.diagonal(L, dim1=-2, dim2=-1)), dim=-1)
+            log_lik = -0.5 * (torch.sum(z * z, dim=-1) + log_det + dist_y.dim * log(2 * pi))
+        else:
+            log_lik = None
+        W = solve_triangular(L, U.mT, upper=False)
+        mean = dist_x.mean + _matvec(W.mT, z)
+        cov = dist_x.cov - W.mT @ W
+    else:
+        K = torch.linalg.solve(dist_y.cov, U, left=False)
+        log_lik = None
+        mean = dist_x.mean + _matvec(K, v)
+        cov = dist_x.cov - K @ U.mT
+
+    return FilteringDistribution(
+        mean=mean,
+        cov=cov,
+        quad_points=dist_x.quad_points,
+        mean_weights=dist_x.mean_weights,
+        cov_weights=dist_x.cov_weights,
+    ), log_lik
 
 
 def kalman_update(
@@ -127,15 +214,8 @@ def kalman_update(
     weights are carried over so the next predict can re-use them.
     """
 
-    K = kalman_gain(dist_y, U, Sinv)
-
-    return FilteringDistribution(
-        mean=dist_x.mean + torch.einsum('...ij,...j->...i', K, y - dist_y.mean),
-        cov=dist_x.cov - K @ U.mT,
-        quad_points=dist_x.quad_points,
-        mean_weights=dist_x.mean_weights,
-        cov_weights=dist_x.cov_weights,
-    )
+    dist, _ = _kalman_update_step(y, dist_x, dist_y, U, compute_log_prob=False, Sinv=Sinv)
+    return dist
 
 
 # ---------------------------------------------------------------------------
@@ -156,10 +236,16 @@ def kf_predict(
     for the propagated covariance ``A P A^T + Q = A U + Q``.
     """
 
-    U = dist.cov @ model.mat_x.mT
+    A = model.mat_x
+    mean = _matvec(A, dist.mean)
+    if u is not None:
+        B = model.mat_u
+        if B is not None:
+            mean = mean + _matvec(B, u)
+    U = dist.cov @ A.mT
     dist = FilteringDistribution(
-        mean=model(dist.mean, u),
-        cov=model.mat_x @ U + model.noise_cov
+        mean=mean,
+        cov=A @ U + model.noise_cov
     )
 
     return (dist, U) if crossCov else dist
@@ -216,6 +302,7 @@ def gaussian_quadrature(
     dist_X: FilteringDistribution,
     u: Tensor = None,
     crossCov: bool = False,
+    particles: Tensor | None = None,
 ) -> Tuple[FilteringDistribution, Tensor] | FilteringDistribution:
 
     """
@@ -229,8 +316,9 @@ def gaussian_quadrature(
 
     additive = isinstance(model, AdditiveModel)
     wm, wc = dist_X.mean_weights, dist_X.cov_weights
+    X = dist_X.particles if particles is None else particles
 
-    Y = _evaluate(model, dist_X.particles, u, stochastic=not additive)
+    Y = _evaluate(model, X, u, stochastic=not additive)
     Ymean = wm @ Y
     res_Y = Y - Ymean.unsqueeze(-2)
     P = (res_Y.mT * wc) @ res_Y
@@ -248,8 +336,8 @@ def gaussian_quadrature(
     )
 
     if crossCov:
-        Xmean = wm @ dist_X.particles
-        res_X = dist_X.particles - Xmean.unsqueeze(-2)
+        Xmean = dist_X.mean if dist_X.mean is not None else wm @ X
+        res_X = X - Xmean.unsqueeze(-2)
         U = (res_X.mT * wc) @ res_Y
         return dist_Y, U
 
@@ -289,9 +377,15 @@ def srkf_predict(
     returns ``None`` in place of a cross-covariance.
     """
 
-    AL, L_Q = _broadcast_batch(model.mat_x @ dist.sqrt_cov, model.sqrt_noise_cov)
+    A = model.mat_x
+    mean = _matvec(A, dist.mean)
+    if u is not None:
+        B = model.mat_u
+        if B is not None:
+            mean = mean + _matvec(B, u)
+    AL, L_Q = _broadcast_batch(A @ dist.sqrt_cov, model.sqrt_noise_cov)
     new_dist = FilteringDistribution(
-        mean=model(dist.mean, u),
+        mean=mean,
         sqrt_cov=_qr_chol(torch.cat([AL, L_Q], dim=-1)),
     )
 
@@ -326,29 +420,41 @@ def srkf_update(
     """
 
     H = model.mat_x
-    HL, L_pred, L_R = _broadcast_batch(H @ dist_x.sqrt_cov, dist_x.sqrt_cov, model.sqrt_noise_cov)
+    L_x = dist_x.sqrt_cov
+    HL, L_pred, L_R = _broadcast_batch(H @ L_x, L_x, model.sqrt_noise_cov)
     batch = L_pred.shape[:-2]
     xdim, ydim = L_pred.shape[-1], L_R.shape[-1]
 
     top = torch.cat([L_R.mT, L_R.new_zeros(*batch, ydim, xdim)], dim=-1)
     bot = torch.cat([HL.mT, L_pred.mT], dim=-1)
     R = torch.linalg.qr(torch.cat([top, bot], dim=-2), mode='reduced').R
+    R = R * _positive_diagonal(R).unsqueeze(-1)
 
     L_S_T, F_T, L_xpost_T = R[..., :ydim, :ydim], R[..., :ydim, ydim:], R[..., ydim:, ydim:]
 
-    sign_S = _positive_diagonal(L_S_T).unsqueeze(-1)
-    L_S_T, F_T = L_S_T * sign_S, F_T * sign_S
-    L_xpost_T = L_xpost_T * _positive_diagonal(L_xpost_T).unsqueeze(-1)
+    y_pred = _matvec(H, dist_x.mean)
+    if u is not None:
+        D = model.mat_u
+        if D is not None:
+            y_pred = y_pred + _matvec(D, u)
+    v = y - y_pred  # innovation
 
-    # F^T = L_S^T K^T  ->  K = (L_S^{-T} F^T)^T
-    K = solve_triangular(L_S_T, F_T, upper=True).mT
-
-    v = y - model(dist_x.mean, u)  # innovation
+    # K v = F L_S^{-1} v = F_T^T z with z = L_S^{-1} v, reused for log_lik.
+    L_S = L_S_T.mT
+    z = _solve_lower_vec(L_S, v)
     posterior = FilteringDistribution(
-        mean=dist_x.mean + torch.einsum('...ij,...j->...i', K, v),
+        mean=dist_x.mean + _matvec(F_T.mT, z),
         sqrt_cov=L_xpost_T.mT,
     )
-    log_lik = _gaussian_log_prob_from_sqrt(v, L_S_T.mT) if compute_log_prob else None
+    if compute_log_prob:
+        if ydim == 1:
+            log_det = 2 * torch.log(L_S[..., 0, 0])
+            log_lik = -0.5 * (z[..., 0] ** 2 + log_det + log(2 * pi))
+        else:
+            log_det = 2 * torch.sum(torch.log(torch.diagonal(L_S, dim1=-2, dim2=-1)), dim=-1)
+            log_lik = -0.5 * (torch.sum(z * z, dim=-1) + log_det + ydim * log(2 * pi))
+    else:
+        log_lik = None
 
     return posterior, log_lik
 
@@ -402,7 +508,7 @@ def particle_filter_update(
     log_lik = particle_log_likelihood(y, dist.particles, observation_model, u)
     prev_log_w = dist.log_weights
     if prev_log_w is None:
-        prev_log_w = torch.full((dist.size,), -log(dist.size))
+        prev_log_w = torch.full((dist.size,), -log(dist.size), dtype=log_lik.dtype, device=log_lik.device)
     new_log_w_unnorm = prev_log_w + log_lik
     log_marg = torch.logsumexp(new_log_w_unnorm, dim=0)
 

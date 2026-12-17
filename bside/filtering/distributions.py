@@ -222,9 +222,26 @@ class FilteringDistribution:
         a ``(...)`` tensor of log-densities.
         """
 
-        L = self.sqrt_cov
         v = x - self.mean
-        z = solve_triangular(L, v.unsqueeze(-1), upper=False).squeeze(-1)
+        if self.dim == 1:
+            if self._cov._sqrt_up_to_date:
+                s = self._cov._sqrt_val[..., 0, 0]
+                z = v[..., 0] / s
+                log_prob = z * z
+                if normalize:
+                    log_prob = log_prob + 2 * torch.log(s) + log(2 * pi)
+            else:
+                var = self._cov.val[..., 0, 0]
+                log_prob = (v[..., 0] ** 2) / var
+                if normalize:
+                    log_prob = log_prob + torch.log(var) + log(2 * pi)
+            return -0.5 * log_prob
+
+        L = self.sqrt_cov
+        if L.ndim == 2 and v.ndim >= 2:
+            z = solve_triangular(L, v.reshape(-1, self.dim).T, upper=False).T.reshape(v.shape)
+        else:
+            z = solve_triangular(L, v.unsqueeze(-1), upper=False).squeeze(-1)
         log_prob = torch.sum(z * z, dim=-1)  # Mahalanobis distance
 
         if normalize:
@@ -240,7 +257,8 @@ class FilteringDistribution:
         
         """Draw ``n`` samples from this Gaussian via the cached Cholesky factor."""
         
-        return torch.randn(n, self.dim) @ self.sqrt_cov.mT + self.mean
+        L = self.sqrt_cov
+        return torch.randn(n, self.dim, dtype=L.dtype, device=L.device) @ L.mT + self.mean
 
     def sample_particles(
         self,
@@ -251,7 +269,7 @@ class FilteringDistribution:
 
         self.particles = self.sample(n)
         # Equal-weight particles after fresh sampling.
-        self.log_weights = -log(n) * torch.ones(n)
+        self.log_weights = torch.full((n,), -log(n), dtype=self.particles.dtype, device=self.particles.device)
 
     # ------------------------------------------------------------------
     # Weighted-particle utilities (used by ParticleFilter)
@@ -264,7 +282,7 @@ class FilteringDistribution:
 
         if self.log_weights is None:
             raise ValueError("log_weights have not been set on this distribution.")
-        return torch.softmax(self.log_weights, dim=0)
+        return torch.softmax(self.log_weights, dim=-1)
 
     def effective_sample_size(
         self
@@ -313,22 +331,22 @@ class FilteringDistribution:
         if method == 'multinomial':
             idx = torch.multinomial(w, n, replacement=True)
         elif method == 'stratified':
-            u = (torch.arange(n) + torch.rand(n)) / n
+            u = (torch.arange(n, dtype=w.dtype, device=w.device) + torch.rand(n, dtype=w.dtype, device=w.device)) / n
             cumw = torch.cumsum(w, dim=0)
-            idx = torch.searchsorted(cumw, u).clamp(max=n - 1)
+            idx = torch.searchsorted(cumw, u, right=True).clamp(max=n - 1)
         elif method == 'systematic':
             # Single uniform draw, common offset for every stratum.
-            u = (torch.arange(n) + torch.rand(1)) / n
+            u = (torch.arange(n, dtype=w.dtype, device=w.device) + torch.rand(1, dtype=w.dtype, device=w.device)) / n
             cumw = torch.cumsum(w, dim=0)
-            idx = torch.searchsorted(cumw, u).clamp(max=n - 1)
+            idx = torch.searchsorted(cumw, u, right=True).clamp(max=n - 1)
         else:
             raise ValueError(
                 f"Unknown resampling method '{method}'. Use 'systematic', "
                 "'stratified', or 'multinomial'."
             )
 
-        self.particles = self.particles[idx].clone()
-        self.log_weights = -log(n) * torch.ones(n)
+        self.particles = self.particles[idx]
+        self.log_weights = torch.full((n,), -log(n), dtype=w.dtype, device=w.device)
 
     # ------------------------------------------------------------------
     # Quadrature point generators
@@ -363,6 +381,12 @@ class FilteringDistribution:
         m = self.mean.unsqueeze(-2)                               # (..., 1, n)
         self.particles = torch.cat([m, m + offsets, m - offsets], dim=-2)
 
+    def _weight_dtype_device(self) -> tuple[torch.dtype, torch.device | None]:
+        ref = self.mean if self.mean is not None else self._particles
+        if ref is not None:
+            return ref.dtype, ref.device
+        return torch.get_default_dtype(), None
+
     def form_ut_weights(
         self,
         alpha: float,
@@ -376,14 +400,13 @@ class FilteringDistribution:
         Gaussian quadrature.
         """
         
+        dtype, device = self._weight_dtype_device()
         lmbda = alpha**2 * (self.dim + kappa) - self.dim if lmbda is None else lmbda
-        Wm = torch.zeros(2 * self.dim + 1)
-        Wc = torch.zeros(2 * self.dim + 1)
+        Wm = torch.full((2 * self.dim + 1,), 1 / (2 * (self.dim + lmbda)), dtype=dtype, device=device)
+        Wc = Wm.clone()
 
         Wm[0] = lmbda / (self.dim + lmbda)
-        Wm[1:] = 1 / (2 * (self.dim + lmbda))
         Wc[0] = lmbda / (self.dim + lmbda) + 1 - alpha**2 + beta
-        Wc[1:] = 1 / (2 * (self.dim + lmbda))
         self.mean_weights = Wm
         self.cov_weights = Wc
 
@@ -406,9 +429,10 @@ class FilteringDistribution:
         rules for ``dim`` larger than ~5.
         """
         
+        dtype, device = self._weight_dtype_device()
         nodes, weights = hermgauss(deg=order)
-        nodes = torch.from_numpy(nodes).float()
-        weights = torch.from_numpy(weights).float() / sqrt(pi)
+        nodes = torch.as_tensor(nodes, dtype=dtype, device=device)
+        weights = torch.as_tensor(weights, dtype=dtype, device=device) / sqrt(pi)
 
         mesh = torch.meshgrid([nodes] * self.dim, indexing='ij')
         points = torch.stack(mesh, dim=-1).reshape(-1, self.dim)
@@ -437,6 +461,7 @@ class FilteringDistribution:
     ) -> None:
         """Equal weights ``1/(2n)`` on each of the 2n cubature points."""
 
-        w = torch.ones(2 * self.dim) / (2 * self.dim)
+        dtype, device = self._weight_dtype_device()
+        w = torch.full((2 * self.dim,), 1.0 / (2 * self.dim), dtype=dtype, device=device)
         self.mean_weights = w
         self.cov_weights = w

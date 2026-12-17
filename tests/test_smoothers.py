@@ -80,3 +80,28 @@ def test_particle_smoother_runs_end_to_end(linear_gaussian_ssm, linear_gaussian_
     # Smoothed mean should be finite
     for d in smooth_hist:
         assert torch.isfinite(d.mean).all()
+
+
+def test_particle_smoother_with_control_inputs_tracks_rts():
+    from bside.filtering.smoothers import ParticleSmoother
+
+    A = torch.tensor([[0.9, 0.05], [-0.05, 0.9]])
+    B = torch.tensor([[0.0], [0.5]])
+    ssm = bside.SSM(
+        2, 1,
+        bside.LinearGaussianModel(model=bside.LinearModel(bside.Matrix(A), bside.Matrix(B)),
+                                  noise_cov=0.05 * torch.eye(2)),
+        bside.LinearGaussianModel(model=bside.LinearModel(bside.Matrix(torch.tensor([[1.0, 0.0]]))),
+                                  noise_cov=torch.tensor([[0.05]])),
+    )
+    init = bside.FilteringDistribution(mean=torch.zeros(2), cov=0.1 * torch.eye(2))
+    u = torch.sin(torch.linspace(0.0, 6.0, 30)).unsqueeze(-1)
+    y = ssm.measure(init.mean, u=u, T=30, process_noise=True)
+    data = bside.Data(y=y, u=u)
+
+    kf_hist = bside.KalmanFilter(ssm).filter(data, init, return_history=True)
+    rts_m = torch.stack([d.mean for d in RTSSmoother(ssm).smooth(kf_hist, u=u)])
+
+    pf_hist = bside.ParticleFilter(ssm, n_particles=1000).filter(data, init, return_history=True)
+    ps_m = torch.stack([d.mean for d in ParticleSmoother(ssm, n_samples=300).smooth(pf_hist, u=u)])
+    assert (ps_m - rts_m).pow(2).mean().sqrt() < 0.25

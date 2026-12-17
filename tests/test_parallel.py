@@ -70,3 +70,91 @@ def test_cholesky_matrix_is_always_positive_definite():
         assert torch.linalg.eigvalsh(Sigma.val).min() > 0
         assert torch.allclose(Sigma.sqrt @ Sigma.sqrt.mT, Sigma.val, atol=1e-5)
     assert torch.allclose(bside.CholeskyMatrix(2 * torch.eye(2)).val, 2 * torch.eye(2))
+
+
+def test_parallel_blelloch_long_sequence_and_float64():
+    """Exercise the work-efficient Blelloch scan branch (T > 1500) in float64."""
+
+    A = torch.tensor([[0.95, 0.1], [-0.1, 0.92]], dtype=torch.float64)
+    B = torch.tensor([[0.0], [0.1]], dtype=torch.float64)
+    Q = 0.02 * torch.eye(2, dtype=torch.float64)
+    C = torch.tensor([[1.0, 0.0]], dtype=torch.float64)
+    R = torch.tensor([[0.05]], dtype=torch.float64)
+    ssm = bside.SSM(
+        2, 1,
+        bside.LinearGaussianModel(model=bside.LinearModel(bside.Matrix(A), bside.Matrix(B)), noise_cov=Q),
+        bside.LinearGaussianModel(model=bside.LinearModel(bside.Matrix(C)), noise_cov=R),
+    )
+    init = bside.FilteringDistribution(
+        mean=torch.tensor([1.0, 0.0], dtype=torch.float64),
+        cov=0.1 * torch.eye(2, dtype=torch.float64),
+    )
+    T = 1601  # odd length > 1500 to test both Blelloch odd-length interleaving and single-LU op
+    data = bside.Data(y=torch.randn(T, 1, dtype=torch.float64), u=torch.randn(T, 1, dtype=torch.float64))
+
+    h_seq, ll_seq = bside.KalmanFilter(ssm).filter(data, init, return_history=True, compute_log_prob=True)
+    h_par, ll_par = bside.ParallelKalmanFilter(ssm).filter(data, init, return_history=True, compute_log_prob=True)
+    assert torch.allclose(ll_seq, ll_par, atol=1e-8)
+    assert torch.allclose(h_seq[-1].mean, h_par[-1].mean, atol=1e-10)
+    assert torch.allclose(h_seq[-1].cov, h_par[-1].cov, atol=1e-10)
+
+    s_seq = bside.RTSSmoother(ssm).smooth(h_seq, u=data.u)
+    s_par = bside.ParallelRTSSmoother(ssm).smooth(h_par, u=data.u)
+    assert torch.allclose(s_seq[0].mean, s_par[0].mean, atol=1e-9)
+    assert torch.allclose(s_seq[0].cov, s_par[0].cov, atol=1e-9)
+
+
+def test_parallel_hessian_and_single_step_smoother():
+    A_mat = bside.Matrix(torch.tensor([[0.9, 0.1], [-0.1, 0.9]], dtype=torch.float64),
+                         mask=torch.ones(2, 2, dtype=torch.bool), indices=torch.arange(4))
+    ssm = bside.SSM(
+        2, 1,
+        bside.LinearGaussianModel(model=bside.LinearModel(A_mat), noise_cov=0.05 * torch.eye(2, dtype=torch.float64)),
+        bside.LinearGaussianModel(
+            model=bside.LinearModel(bside.Matrix(torch.tensor([[1.0, 0.0]], dtype=torch.float64))),
+            noise_cov=torch.tensor([[0.05]], dtype=torch.float64),
+        ),
+    )
+    init = bside.FilteringDistribution(mean=torch.zeros(2, dtype=torch.float64), cov=torch.eye(2, dtype=torch.float64))
+    data = bside.Data(y=torch.randn(30, 1, dtype=torch.float64))
+    post = bside.Posterior(bside.ParallelKalmanFilter(ssm), data, init)
+    cov = bside.laplace_covariance(post, torch.tensor([0.9, 0.1, -0.1, 0.9], dtype=torch.float64))
+    assert cov.shape == (4, 4) and torch.isfinite(cov).all()
+
+    # Single-step smoother history and batched smoother with unbatched u
+    smoothed, gains = bside.ParallelRTSSmoother(ssm).smooth([init], return_gains=True)
+    assert len(smoothed) == 1 and gains == []
+
+    ssm_u = _ssm_with_inputs()
+    hist = [bside.FilteringDistribution(mean=torch.randn(3, 2), cov=0.1 * torch.eye(2)) for _ in range(10)]
+    u_unbatched = torch.randn(10, 1)
+    s_par = bside.ParallelRTSSmoother(ssm_u).smooth(hist, u=u_unbatched)
+    s_seq = bside.RTSSmoother(ssm_u).smooth(hist, u=u_unbatched)
+    assert torch.allclose(s_par[0].mean, s_seq[0].mean, atol=1e-4)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+def test_filters_and_inference_run_on_cuda():
+    dev = torch.device("cuda")
+    A = bside.Matrix(0.9 * torch.eye(2, device=dev), mask=torch.eye(2, dtype=torch.bool, device=dev),
+                     indices=torch.arange(2, device=dev))
+    ssm = bside.SSM(
+        2, 2,
+        bside.LinearGaussianModel(model=bside.LinearModel(A), noise_cov=0.1 * torch.eye(2, device=dev)),
+        bside.LinearGaussianModel(model=bside.LinearModel(bside.Matrix(torch.eye(2, device=dev))),
+                                  noise_cov=0.1 * torch.eye(2, device=dev)),
+    )
+    init = bside.FilteringDistribution(mean=torch.zeros(2, device=dev), cov=torch.eye(2, device=dev))
+    with torch.no_grad():
+        data = bside.Data(y=ssm.measure(init.mean, T=30))
+    assert data.y.device.type == "cuda"
+
+    for flt in (bside.KalmanFilter(ssm), bside.ParallelKalmanFilter(ssm),
+                bside.SquareRootKalmanFilter(ssm), bside.UnscentedKalmanFilter(ssm),
+                bside.GaussHermiteFilter(ssm, order=3), bside.ParticleFilter(ssm, n_particles=100)):
+        _, ll = flt.filter(data, init, compute_log_prob=True)
+        assert ll.device.type == "cuda" and torch.isfinite(ll)
+
+    post = bside.Posterior(bside.ParallelKalmanFilter(ssm), data, init)
+    theta_hat, _ = bside.map_estimate(post, torch.tensor([0.8, 0.8], device=dev), n_steps=5)
+    assert theta_hat.device.type == "cuda" and torch.isfinite(theta_hat).all()

@@ -131,10 +131,17 @@ class _QuadraturePredict(FilterPredict):
     def form_points(self, dist: FilteringDistribution) -> None:
         raise NotImplementedError
 
+    def _make_points(self, dist: FilteringDistribution) -> Tensor:
+        tmp = dist.snapshot()
+        self.form_points(tmp)
+        return tmp.particles
+
     def __call__(self, model, dist, u=None, crossCov=False):
         if self.regenerate_points or dist.particles is None:
-            self.form_points(dist)
-        return F.gaussian_quadrature(model, dist, u, crossCov)
+            particles = self._make_points(dist)
+        else:
+            particles = dist.particles
+        return F.gaussian_quadrature(model, dist, u, crossCov, particles=particles)
 
 
 class UnscentedKalmanPredict(_QuadraturePredict):
@@ -147,6 +154,11 @@ class UnscentedKalmanPredict(_QuadraturePredict):
     def form_points(self, dist):
         dist.form_ut_points(self.lmbda)
 
+    def _make_points(self, dist):
+        offsets = dist._scaled_sqrt_cov((dist.dim + self.lmbda) ** 0.5)
+        m = dist.mean.unsqueeze(-2)
+        return torch.cat([m, m + offsets, m - offsets], dim=-2)
+
 
 class GaussHermitePredict(_QuadraturePredict):
     """Gauss-Hermite quadrature predict (tensor-product nodes)."""
@@ -154,12 +166,20 @@ class GaussHermitePredict(_QuadraturePredict):
     def form_points(self, dist):
         dist.form_gh_points()
 
+    def _make_points(self, dist):
+        return dist.quad_points @ dist._scaled_sqrt_cov(2.0 ** 0.5) + dist.mean.unsqueeze(-2)
+
 
 class CubatureKalmanPredict(_QuadraturePredict):
     """3rd-order spherical-cubature predict (Arasaratnam & Haykin, 2009)."""
 
     def form_points(self, dist):
         dist.form_cubature_points()
+
+    def _make_points(self, dist):
+        offsets = dist._scaled_sqrt_cov(dist.dim ** 0.5)
+        m = dist.mean.unsqueeze(-2)
+        return torch.cat([m + offsets, m - offsets], dim=-2)
 
 
 # ---------------------------------------------------------------------------
@@ -277,6 +297,8 @@ class Filter(ABC):
     ) -> Tuple[FilteringDistribution, Tensor | None]:
 
         y_dist, U = self.observations_filter(model=self.observations, dist=dist, u=u, crossCov=True)
+        if type(self.update) in (KalmanUpdate, GaussQuadKalmanUpdate):
+            return F._kalman_update_step(y, dist, y_dist, U, compute_log_prob=compute_log_prob)
         log_lik = y_dist.log_prob(y) if compute_log_prob else None
         return self.update(y, dist, y_dist, U), log_lik
 
@@ -323,6 +345,9 @@ class Filter(ABC):
 
         dist = self.initialize(init_dist)
         mask = data.mask
+        all_observed = bool(mask.all())
+        mask_1d = None if (all_observed or mask.ndim != 1) else mask.tolist()
+        y_all, u_all = data.y, data.u
         history = [] if return_history else None
         log_prob = 0.0
 
@@ -331,11 +356,20 @@ class Filter(ABC):
 
         for t in range(len(data)):
             if t > 0 or not y0:
-                dist = self.predict_step(dist, u=_input_at(data.u, t - 1 if y0 else t))
+                dist = self.predict_step(dist, u=_input_at(u_all, t - 1 if y0 else t))
 
-            dist, log_lik = self._update_observed(
-                data.y[..., t, :], mask[..., t], dist, _input_at(data.u, t), compute_log_prob,
-            )
+            u_t = _input_at(u_all, t)
+            if all_observed:
+                dist, log_lik = self.update_step(y_all[..., t, :], dist, u=u_t, compute_log_prob=compute_log_prob)
+            elif mask_1d is not None:
+                if mask_1d[t]:
+                    dist, log_lik = self.update_step(y_all[..., t, :], dist, u=u_t, compute_log_prob=compute_log_prob)
+                else:
+                    log_lik = 0.0
+            else:
+                dist, log_lik = self._update_observed(
+                    y_all[..., t, :], mask[..., t], dist, u_t, compute_log_prob,
+                )
             if compute_log_prob:
                 log_prob = log_prob + log_lik
             if return_history:
@@ -370,13 +404,27 @@ class Filter(ABC):
             torch.where(observed.unsqueeze(-1), y, 0.0), dist, u=u, compute_log_prob=compute_log_prob,
         )
         keep = observed.unsqueeze(-1)
-        selected = FilteringDistribution(
-            mean=torch.where(keep, updated.mean, dist.mean),
-            cov=torch.where(keep.unsqueeze(-1), updated.cov, dist.cov),
-            quad_points=updated.quad_points,
-            mean_weights=updated.mean_weights,
-            cov_weights=updated.cov_weights,
+        use_sqrt = (
+            updated._cov is not None and dist._cov is not None
+            and updated._cov._sqrt_up_to_date and dist._cov._sqrt_up_to_date
+            and not (updated._cov._up_to_date and dist._cov._up_to_date)
         )
+        if use_sqrt:
+            selected = FilteringDistribution(
+                mean=torch.where(keep, updated.mean, dist.mean),
+                sqrt_cov=torch.where(keep.unsqueeze(-1), updated.sqrt_cov, dist.sqrt_cov),
+                quad_points=updated.quad_points,
+                mean_weights=updated.mean_weights,
+                cov_weights=updated.cov_weights,
+            )
+        else:
+            selected = FilteringDistribution(
+                mean=torch.where(keep, updated.mean, dist.mean),
+                cov=torch.where(keep.unsqueeze(-1), updated.cov, dist.cov),
+                quad_points=updated.quad_points,
+                mean_weights=updated.mean_weights,
+                cov_weights=updated.cov_weights,
+            )
         return selected, (torch.where(observed, log_lik, 0.0) if compute_log_prob else None)
 
     def nlog_marginal_likelihood(

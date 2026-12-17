@@ -176,3 +176,62 @@ def test_filter_does_not_mutate_init_dist(linear_gaussian_ssm, linear_gaussian_d
     bside.UnscentedKalmanFilter(linear_gaussian_ssm).filter(linear_gaussian_data["data"], init)
     assert torch.equal(init.mean, mean) and torch.equal(init.cov, cov)
     assert init.mean_weights is None and init.particles is None
+
+
+@pytest.mark.parametrize("FilterCls,kwargs", [
+    (bside.KalmanFilter, {}),
+    (bside.SquareRootKalmanFilter, {}),
+    (bside.UnscentedKalmanFilter, {}),
+    (bside.GaussHermiteFilter, {"order": 3}),
+    (bside.CubatureKalmanFilter, {}),
+    (bside.ParticleFilter, {"n_particles": 200}),
+])
+def test_filters_work_in_float64(FilterCls, kwargs):
+    """All filters must honor float64 inputs even when default dtype is float32."""
+
+    A = torch.tensor([[0.9, 0.1], [-0.1, 0.9]], dtype=torch.float64)
+    Q = 0.05 * torch.eye(2, dtype=torch.float64)
+    C = torch.eye(2, dtype=torch.float64)
+    R = 0.05 * torch.eye(2, dtype=torch.float64)
+    ssm = bside.SSM(
+        2, 2,
+        bside.LinearGaussianModel(model=bside.LinearModel(bside.Matrix(A)), noise_cov=Q),
+        bside.LinearGaussianModel(model=bside.LinearModel(bside.Matrix(C)), noise_cov=R),
+    )
+    init = bside.FilteringDistribution(
+        mean=torch.tensor([1.0, 0.0], dtype=torch.float64),
+        cov=0.1 * torch.eye(2, dtype=torch.float64),
+    )
+    y = ssm.measure(init.mean, T=15)
+    assert y.dtype == torch.float64
+    dist, ll = FilterCls(ssm, **kwargs).filter(bside.Data(y=y), init, compute_log_prob=True)
+    assert ll.dtype == torch.float64 and torch.isfinite(ll)
+
+
+def test_multidim_obs_kalman_and_srkf_agree_with_partial_batch_mask():
+    A = torch.tensor([[0.9, 0.1], [-0.2, 0.85]], dtype=torch.float64)
+    Q = torch.tensor([[0.05, 0.01], [0.01, 0.04]], dtype=torch.float64)
+    C = torch.tensor([[1.0, 0.2], [-0.1, 1.0]], dtype=torch.float64)
+    R = torch.tensor([[0.04, 0.005], [0.005, 0.03]], dtype=torch.float64)
+    ssm = bside.SSM(
+        2, 2,
+        bside.LinearGaussianModel(model=bside.LinearModel(bside.Matrix(A)), noise_cov=Q),
+        bside.LinearGaussianModel(model=bside.LinearModel(bside.Matrix(C)), noise_cov=R),
+    )
+    init = bside.FilteringDistribution(
+        mean=torch.tensor([1.0, -0.5], dtype=torch.float64),
+        sqrt_cov=torch.linalg.cholesky(0.2 * torch.eye(2, dtype=torch.float64)),
+    )
+    y = torch.randn(3, 25, 2, dtype=torch.float64)
+    mask = torch.ones(3, 25, dtype=torch.bool)
+    mask[0, 5] = False
+    mask[1, 10] = False
+    mask[:, 15] = False
+    data = bside.Data(y=y, mask=mask)
+
+    kf_dist, kf_ll = bside.KalmanFilter(ssm).filter(data, init, compute_log_prob=True)
+    sr_dist, sr_ll = bside.SquareRootKalmanFilter(ssm).filter(data, init, compute_log_prob=True)
+    assert sr_dist._cov._sqrt_up_to_date and not sr_dist._cov._up_to_date
+    assert torch.allclose(kf_dist.mean, sr_dist.mean, atol=1e-10)
+    assert torch.allclose(kf_dist.cov, sr_dist.cov, atol=1e-10)
+    assert torch.allclose(kf_ll, sr_ll, atol=1e-10)
